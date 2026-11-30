@@ -216,6 +216,24 @@ Per MCP: `stop_workflow_deployment` + `start_workflow_deployment` (`deployment_n
 sonst `terminate_workflow_execution` mit `expected_deployment_name="jarvis-bridge"`) und Bridge-Runs
 wieder ~7–13 s.
 
+## Runbook: Chat-Session terminiert (410 Gone / SessionTerminatedError)
+
+**Symptome**: Run-Details enthalten `status=session-terminated`; Bridge-Logs zeigen
+`410 Gone ... is not accepting commands because it is terminated` bei
+`POST /v2/agents/sessions/{id}/turn/start`. Ursache: Mistral terminiert Agent-Sessions nach 24 h
+Idle bzw. spätestens nach 1 Woche — die Session-ID im State (`chats[].session_key`) zeigt dann
+auf eine tote Session. **Wichtig**: die Nachricht war zu diesem Zeitpunkt bereits aus `/v1/receive`
+dequeued (destruktiv!) — ohne Behandlung ist sie verloren.
+
+**Eingebauter Schutz**: Bei 410 wird in `_process_message` sofort eine **frische Session mit
+uuid-Suffix im Key** (`signal-chat:{chat}:e{n}:{uuid8}`) angelegt und der Turn erneut versucht
+(`_run_with_retry` bricht bei 410 sofort ab, statt sinnlos zu retrien). Klappt das, antwortet der
+Chat normal (Memory der alten Session ist serverseitig eh weg). Schlägt auch das fehl, fängt
+`_process_message_guarded` ab: Owner-DM mit Absender + Text-Vorschau
+(„...konnte nicht verarbeitet werden (Chat-Session serverseitig terminiert, 410 Gone)...“,
+bitte ggf. erneut senden) und Run-Detail `status=session-terminated` — kein Retry-Sturm, kein
+stiller Verlust.
+
 ## Entwicklung
 
 Lokale Checks (identisch zur CI in `.github/workflows/ci.yml`):

@@ -75,6 +75,29 @@ def _is_agent_down_error(error: BaseException) -> bool:
     return "no worker serves" in text or "409 Conflict" in text
 
 
+def _is_session_terminated_error(error: BaseException) -> bool:
+    """410 Gone / SessionTerminatedError: Session wurde serverseitig terminiert (24h idle / max. Lifetime)."""
+    text = str(error)
+    low = text.lower()
+    return (
+        type(error).__name__ == "SessionTerminatedError"
+        or "sessionterminatederror" in low
+        or "is not accepting commands" in low
+        or "is terminated" in low
+        or ("410" in text and "gone" in low)
+    )
+
+
+def _fresh_session_key(chat_key: str, chat_state: dict[str, Any]) -> str:
+    """Neue Session-Epoche mit garantiert frischem Key (uuid-Suffix), damit start_session eine NEUE Session anlegt."""
+    import uuid
+
+    chat_state["session_epoch"] = int(chat_state.get("session_epoch", 0)) + 1
+    session_key = f"signal-chat:{chat_key}:e{chat_state['session_epoch']}:{uuid.uuid4().hex[:8]}"
+    chat_state["session_key"] = session_key
+    return session_key
+
+
 async def _probe_agent_via_session() -> tuple[bool, str]:
     from mistralai import agents
 
@@ -290,6 +313,25 @@ async def _process_message_guarded(message: dict[str, Any], state: dict[str, Any
     try:
         return await _process_message(message, state)
     except Exception as error:
+        if _is_session_terminated_error(error) and not _is_agent_down_error(error):
+            # 410: Chat-Session serverseitig terminiert. Recovery in _process_message ist bereits
+            # gelaufen — wenn es hier ankommt, bleibt nur Owner-DM (Nachricht war schon dequeued).
+            logger.warning("process_message %s: Session terminiert (410) – Owner-DM, kein Retry-Sturm", message.get("key"))
+            owner = _owner_dm_recipient()
+            if owner:
+                try:
+                    import signal_client
+
+                    preview = (message.get("text") or "").strip()[:200] or "(nur Anhänge)"
+                    await signal_client.send(
+                        [owner],
+                        f"⚠️ Nachricht von {message.get('sender_name', '?')} konnte nicht verarbeitet werden "
+                        f"(Chat-Session serverseitig terminiert, 410 Gone). Inhalt: „{preview}“ — bitte ggf. erneut senden.",
+                    )
+                except Exception:
+                    pass
+            detail = {"key": message.get("key"), "status": "session-terminated", "error": str(error)[:200], "chat": message.get("chat_key")}
+            return detail, state
         if not _is_agent_down_error(error):
             raise
         _agent_probe_ok, _agent_probe_at, _agent_probe_error = False, time.time(), str(error)[:300]
@@ -673,13 +715,19 @@ async def _process_message(message: dict[str, Any], state: dict[str, Any]) -> tu
     except Exception as error:
         if _is_agent_down_error(error):
             raise  # 409 no worker: Epoch-Retry wuerde sofort wieder 409 liefern
-        if user_api_key:
-            _agent_registered = False
-            await ensure_agent_registered(agent_name, user_api_key)
-        chat_state["session_epoch"] = int(chat_state.get("session_epoch", 0)) + 1
-        session_key = f"signal-chat:{message['chat_key']}:e{chat_state['session_epoch']}"
-        chat_state["session_key"] = session_key
-        session = await agent.start_session(idempotency_key=session_key)
+        if _is_session_terminated_error(error):
+            # 410: Session serverseitig terminiert -> garantiert frischer Key, damit eine neue Session angelegt wird
+            logger.warning("start_session 410/terminated: chat=%s key=%s -> frische Session", message["chat_key"], session_key)
+            session_key = _fresh_session_key(message["chat_key"], chat_state)
+            session = await agent.start_session(idempotency_key=session_key)
+        else:
+            if user_api_key:
+                _agent_registered = False
+                await ensure_agent_registered(agent_name, user_api_key)
+            chat_state["session_epoch"] = int(chat_state.get("session_epoch", 0)) + 1
+            session_key = f"signal-chat:{message['chat_key']}:e{chat_state['session_epoch']}"
+            chat_state["session_key"] = session_key
+            session = await agent.start_session(idempotency_key=session_key)
 
     import asyncio
 
@@ -702,6 +750,8 @@ async def _process_message(message: dict[str, Any], state: dict[str, Any]) -> tu
                 return await sess.run(envelope, idempotency_key=turn_key, on_event=_collect_event)
             except Exception as error:
                 last_error = error
+                if _is_session_terminated_error(error):
+                    break  # Retry gegen terminierte Session ist zwecklos – frische Session noetig
                 if attempt < 2:
                     await asyncio.sleep(5 * (attempt + 1))
         raise last_error
@@ -711,16 +761,30 @@ async def _process_message(message: dict[str, Any], state: dict[str, Any]) -> tu
     except Exception as error:
         if _is_agent_down_error(error):
             raise
-        # Session evtl. an einen toten Worker gebunden (503 / OutcomeUnknown nach Redeploy):
-        # neue Session ueber Epoch-Schluessel versuchen, damit der Chat wieder antwortet.
-        if user_api_key:
-            _agent_registered = False
-            await ensure_agent_registered(agent_name, user_api_key)
-        chat_state["session_epoch"] = int(chat_state.get("session_epoch", 0)) + 1
-        session_key = f"signal-chat:{message['chat_key']}:e{chat_state['session_epoch']}"
-        chat_state["session_key"] = session_key
-        session = await agent.start_session(idempotency_key=session_key)
-        record = await _run_with_retry(session, f"signal-msg:{message['key']}")
+        if _is_session_terminated_error(error):
+            # 410 Gone: Session serverseitig terminiert (24h idle / max. Lifetime). Frische Session mit
+            # uuid-Suffix anlegen und Turn erneut versuchen – sonst ist die dequeuete Nachricht verloren.
+            logger.warning(
+                "run 410/terminated: chat=%s msg=%s session=%s -> frische Session",
+                message["chat_key"],
+                message["key"],
+                getattr(session, "id", "?"),
+            )
+            session_key = _fresh_session_key(message["chat_key"], chat_state)
+            session = await agent.start_session(idempotency_key=session_key)
+            logger.info("neue Session: key=%s id=%s", session_key, getattr(session, "id", "?"))
+            record = await _run_with_retry(session, f"signal-msg:{message['key']}")
+        else:
+            # Session evtl. an einen toten Worker gebunden (503 / OutcomeUnknown nach Redeploy):
+            # neue Session ueber Epoch-Schluessel versuchen, damit der Chat wieder antwortet.
+            if user_api_key:
+                _agent_registered = False
+                await ensure_agent_registered(agent_name, user_api_key)
+            chat_state["session_epoch"] = int(chat_state.get("session_epoch", 0)) + 1
+            session_key = f"signal-chat:{message['chat_key']}:e{chat_state['session_epoch']}"
+            chat_state["session_key"] = session_key
+            session = await agent.start_session(idempotency_key=session_key)
+            record = await _run_with_retry(session, f"signal-msg:{message['key']}")
     if isinstance(record, agents.Busy):
         record = await record.turn.result(on_event=_collect_event)
 

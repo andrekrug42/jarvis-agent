@@ -462,3 +462,52 @@ def test_process_message_guarded_agent_down_dm_and_no_reraise(monkeypatch):
     except RuntimeError:
         raised = True
     assert raised
+
+
+def test_is_session_terminated_error():
+    assert bridge._is_session_terminated_error(
+        Exception(
+            "Sessions API answered 410 Gone to POST /v2/agents/sessions/01a21826/turn/start: "
+            "Agent session 01a21826 is not accepting commands because it is terminated"
+        )
+    )
+    assert bridge._is_session_terminated_error(Exception("Agent session x is terminated"))
+    assert bridge._is_session_terminated_error(Exception("SessionTerminatedError: gone"))
+    assert not bridge._is_session_terminated_error(Exception("409 Conflict"))
+    assert not bridge._is_session_terminated_error(Exception("httpx.ReadTimeout"))
+    assert not bridge._is_session_terminated_error(RuntimeError("boom"))
+
+
+def test_fresh_session_key_unique_and_stored():
+    chat_state = {}
+    k1 = bridge._fresh_session_key("dm:+49", chat_state)
+    k2 = bridge._fresh_session_key("dm:+49", chat_state)
+    assert k1 != k2
+    assert k1.startswith("signal-chat:dm:+49:e1:")
+    assert k2.startswith("signal-chat:dm:+49:e2:")
+    assert chat_state["session_key"] == k2
+    assert chat_state["session_epoch"] == 2
+
+
+def test_process_message_guarded_session_terminated_dm_and_no_reraise(monkeypatch):
+    import signal_client
+
+    async def fake_process_410(message, state):
+        raise Exception(
+            "Sessions API answered 410 Gone to POST /v2/agents/sessions/01a21826/turn/start: "
+            "Agent session 01a21826 is not accepting commands because it is terminated"
+        )
+
+    monkeypatch.setattr(bridge, "_process_message", fake_process_410)
+    sends = []
+
+    async def fake_send(recipients, message, attachments=None):
+        sends.append(message)
+
+    monkeypatch.setattr(signal_client, "send", fake_send)
+    monkeypatch.setattr(bridge, "_owner_dm_recipient", lambda: "owner-uuid")
+    msg = _message(text="Hallo?")
+    detail, state = asyncio.run(bridge._process_message_guarded(msg, {}))
+    assert detail["status"] == "session-terminated" and detail["key"] == "k1" and detail["chat"] == "dm:uuid-1"
+    assert "agent" not in state  # agent-down-Pfad wurde nicht angefasst
+    assert len(sends) == 1 and "Hallo?" in sends[0] and "410" in sends[0] and "Melina Krug" in sends[0]
